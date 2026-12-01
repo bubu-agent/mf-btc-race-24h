@@ -20,6 +20,10 @@ Rules (all in whole-number price units, so the bot is deterministic):
   * Exit: sell everything when EMA(12) falls back below EMA(21) by more
     than 25 bps, or when the close falls 250 bps below the highest close
     seen since entry (crash stop). Re-entry on the next cross is allowed.
+    After a crash stop, re-entry needs a *fresh* cross (fast EMA dipping
+    back below the slow one and crossing up again) instead of merely
+    fast-above-slow, so a single crash does not whipsaw the bot straight
+    back into the same falling market.
   * Fallback: if the averages never cross for 480 tradeable bars and the
     close is at or above EMA(120) (so the longer trend is not down), buy
     anyway — a flat market that later rallies is still worth riding, and
@@ -60,8 +64,12 @@ class Trend:
         self.fast = None
         self.slow = None
         self.long = None
+        self.prev_fast = None
+        self.prev_slow = None
 
     def update(self, close):
+        self.prev_fast = self.fast
+        self.prev_slow = self.slow
         if self.fast is None:
             self.fast = close
             self.slow = close
@@ -73,6 +81,14 @@ class Trend:
 
     def uptrend(self):
         return self.fast is not None and self.fast > self.slow
+
+    def fresh_cross(self):
+        """Fast EMA crossed above the slow one on this very bar."""
+        return (
+            self.prev_fast is not None
+            and self.prev_fast <= self.prev_slow
+            and self.fast > self.slow
+        )
 
     def broke_down(self):
         if self.fast is None:
@@ -86,6 +102,7 @@ class Bot:
         self.in_position = False
         self.peak_close = 0
         self.first_tradeable_seq = None
+        self.needs_fresh_cross = False
 
     def on_batch(self, state, batch):
         close = state.close(SYMBOL)
@@ -111,11 +128,17 @@ class Bot:
                 self.peak_close = close
                 return []
             enter = self.trend.uptrend()
-            if not enter and bars_since_open >= FALLBACK_BARS:
+            if self.needs_fresh_cross:
+                # After a crash stop, only a fresh cross may re-enter:
+                # fast-above-slow alone would buy straight back into
+                # the same falling market.
+                enter = self.trend.fresh_cross()
+            if not enter and bars_since_open >= FALLBACK_BARS and not self.needs_fresh_cross:
                 # Never crossed, but the long trend is not down: ride it.
                 enter = close >= self.trend.long
             if enter and state.cash >= 100_000_000:
                 self.in_position = True
+                self.needs_fresh_cross = False
                 self.peak_close = close
                 return [{
                     "side": "buy",
@@ -134,6 +157,8 @@ class Bot:
             return []
         if crashed or self.trend.broke_down():
             self.in_position = False
+            if crashed:
+                self.needs_fresh_cross = True
             return [{
                 "side": "sell",
                 "symbol": SYMBOL,
